@@ -2,6 +2,7 @@
 import asyncio
 import html
 import logging
+import os
 import re
 import shutil
 import time
@@ -10,7 +11,7 @@ from dataclasses import dataclass, field
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from telethon import Button, TelegramClient, errors, events
+from telethon import Button, TelegramClient, errors, events, functions, types
 
 import config as cfg
 import media
@@ -577,6 +578,8 @@ async def on_message(event):
         await deny(event)
         return
 
+    if is_admin(uid):
+        await set_admin_commands(uid)
     sender = await event.get_sender()
     db.touch(uid, getattr(sender, "username", None), getattr(sender, "first_name", None))
     name = getattr(sender, "first_name", None) or "do'st"
@@ -650,9 +653,78 @@ async def on_callback(event):
             pass
 
 
+# ---------------- bot profili (buyruqlar, tavsif) ----------------
+ABOUT = "🎞 Videodan SRT subtitrlarini ajratib beruvchi yopiq bot"
+DESCRIPTION = (
+    "🎞 MKV/MP4 videodan subtitrlarni .srt fayl qilib ajratib beraman.\n\n"
+    "• 2 GB gacha video\n• Bir nechta subtitr trekidan tanlash\n"
+    "• Gemini AI orqali tarjima (🇺🇿 🇷🇺 🇬🇧)\n\n"
+    "🔒 Bot yopiq: foydalanish uchun admin ruxsati kerak. Boshlash uchun /start ni bosing."
+)
+USER_CMDS = [
+    types.BotCommand("start", "Botni ishga tushirish"),
+    types.BotCommand("help", "Yordam"),
+    types.BotCommand("id", "Mening Telegram ID'im"),
+]
+ADMIN_CMDS = USER_CMDS + [
+    types.BotCommand("admin", "Admin panel"),
+    types.BotCommand("cancel", "Amalni bekor qilish"),
+]
+admin_cmds_set: set[int] = set()
+
+
+async def set_admin_commands(uid: int):
+    """Adminga /admin buyrug'ini menyuda ko'rsatadi (boshqalar ko'rmaydi)."""
+    if uid in admin_cmds_set:
+        return
+    try:
+        peer = await client.get_input_entity(uid)
+        await client(functions.bots.SetBotCommandsRequest(
+            scope=types.BotCommandScopePeer(peer=peer), lang_code="", commands=ADMIN_CMDS))
+        admin_cmds_set.add(uid)
+    except Exception as e:
+        log.debug("Admin buyruqlarini o'rnatib bo'lmadi (%s): %s", uid, e)
+
+
+async def setup_profile():
+    try:
+        await client(functions.bots.SetBotCommandsRequest(
+            scope=types.BotCommandScopeDefault(), lang_code="", commands=USER_CMDS))
+        log.info("Buyruqlar menyusi o'rnatildi")
+    except Exception as e:
+        log.warning("Buyruqlarni o'rnatib bo'lmadi: %s", e)
+    try:
+        await client(functions.bots.SetBotInfoRequest(lang_code="", about=ABOUT, description=DESCRIPTION))
+        log.info("Bot tavsifi o'rnatildi")
+    except Exception as e:
+        log.warning("Tavsifni o'rnatib bo'lmadi (BotFather orqali qo'ying): %s", e)
+    for aid in cfg.ADMIN_IDS:
+        await set_admin_commands(aid)
+
+
+async def start_health_server():
+    """Render/Koyeb kabi hostinglar Web Service uchun ochiq port talab qiladi."""
+    port = os.getenv("PORT")
+    if not port:
+        return
+    from aiohttp import web
+
+    async def ok(_):
+        return web.Response(text="OK")
+
+    app = web.Application()
+    app.router.add_get("/", ok)
+    app.router.add_get("/health", ok)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", int(port)).start()
+    log.info("Health-server %s portda ishlayapti", port)
+
+
 async def main():
     global client, db, translator, sem
     cfg.validate()
+    await start_health_server()
     for tool in ("ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             raise SystemExit(f"{tool} topilmadi. Uni o'rnating (README ga qarang).")
@@ -660,6 +732,8 @@ async def main():
     cfg.TMP_DIR.mkdir(exist_ok=True)
 
     db = Database(cfg.DATA_DIR / "bot.db")
+    for seed in cfg.ALLOWED_IDS:  # hosting diski o'chib ketsa ham ro'yxat tiklanadi
+        db.add_user(seed, added_by=0)
     translator = GeminiTranslator(cfg.GEMINI_API_KEY, cfg.GEMINI_MODEL)
     sem = asyncio.Semaphore(cfg.MAX_PARALLEL)
     client = TelegramClient(str(cfg.DATA_DIR / "session"), cfg.API_ID, cfg.API_HASH)
@@ -670,6 +744,7 @@ async def main():
     me = await client.get_me()
     log.info("Bot ishga tushdi: @%s | adminlar: %s | Gemini: %s",
              me.username, sorted(cfg.ADMIN_IDS), "ON" if translator.enabled else "OFF")
+    await setup_profile()
     asyncio.create_task(janitor())
     await client.run_until_disconnected()
 
