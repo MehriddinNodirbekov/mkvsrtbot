@@ -209,16 +209,21 @@ async def show_menu(target, job: Job):
     await render(target, text, menu_buttons(job))
 
 
+def srt_path(job: Job, st: dict) -> Path:
+    same = [s for s in job.streams if s["lang"] == st["lang"]]
+    stem = safe_name(Path(job.name).stem)[:80]
+    suffix = f"_{st['index']}" if len(same) > 1 else ""
+    return job.dir / f"{stem}.{safe_name(st['lang'])}{suffix}.srt"
+
+
 async def ensure_srt(job: Job, idx: int) -> Path:
     async with job.lock:
         job.touched = time.time()
         if idx in job.srts and job.srts[idx].exists():
             return job.srts[idx]
-        st = job.stream(idx)
-        same = [s for s in job.streams if s["lang"] == st["lang"]]
-        stem = safe_name(Path(job.name).stem)[:80]
-        suffix = f"_{idx}" if len(same) > 1 else ""
-        out = job.dir / f"{stem}.{safe_name(st['lang'])}{suffix}.srt"
+        if not job.video.exists():
+            raise media.MediaError("Subtitr fayli topilmadi. Videoni qayta yuboring.")
+        out = srt_path(job, job.stream(idx))
         async with sem:
             await media.extract_srt(job.video, idx, out)
         job.srts[idx] = out
@@ -234,6 +239,82 @@ async def send_srt(chat_id, job: Job, idx: int) -> Path:
         caption=f"✅ <b>{esc(st['lang_name'])}</b> · {count} ta subtitr qatori")
     db.log_job(job.user_id, job.name, job.size, f"extract:{st['lang']}")
     return path
+
+
+HEAD_CHUNKS = 16  # ~8 MB: trek ro'yxatini o'qish uchun fayl boshi yetarli
+
+
+def is_matroska(f, ext: str) -> bool:
+    mime = (f.mime_type or "").lower()
+    return ext.lower() in {".mkv", ".webm", ".mka"} or "matroska" in mime or "webm" in mime
+
+
+async def stream_extract(message, job: Job, status) -> bool:
+    """Videoni diskka saqlamasdan, oqim bilan ffmpeg ga uzatib subtitrlarni ajratadi.
+    True -> tayyor; False -> oddiy (diskka yuklash) usuliga o'tish kerak."""
+    head = job.dir / "head.bin"
+    try:
+        with open(head, "wb") as fh:
+            async for chunk in client.iter_download(message.media, limit=HEAD_CHUNKS):
+                fh.write(chunk)
+        try:
+            streams = await media.probe_subtitles(head)
+        except media.MediaError:
+            return False
+    finally:
+        head.unlink(missing_ok=True)
+
+    if not streams and job.size > HEAD_CHUNKS * 512 * 1024:
+        return False  # fayl boshidan trek topilmadi — ishonch uchun to'liq tekshiramiz
+    job.streams = streams
+    text = [s for s in streams if s["text"]]
+    if not text:
+        return True
+
+    outs = {}
+    cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", "pipe:0"]
+    for s in text:
+        out = srt_path(job, s)
+        outs[s["index"]] = out
+        cmd += ["-map", f"0:{s['index']}", "-c:s", "srt", str(out)]
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE)
+    err_task = asyncio.create_task(proc.stderr.read())
+    prog = Progress(status, "📥 Yuklab olinmoqda (diskka saqlanmaydi)")
+    got = 0
+    try:
+        try:
+            async for chunk in client.iter_download(message.media):
+                proc.stdin.write(chunk)
+                await proc.stdin.drain()
+                got += len(chunk)
+                await prog(got, job.size)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # ffmpeg erta tugadi — sababi stderr da
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+        await asyncio.wait_for(proc.wait(), 300)
+    except BaseException:
+        if proc.returncode is None:
+            proc.kill()
+        raise
+    err = (await err_task).decode(errors="replace").strip()
+
+    for s in text:
+        out = outs[s["index"]]
+        if out.exists() and out.stat().st_size > 0:
+            job.srts[s["index"]] = out
+        else:
+            s["text"] = False  # bu trekni ajratib bo'lmadi
+    if not job.srts:
+        tail = err.splitlines()[-1] if err else "noma'lum xato"
+        raise media.MediaError(f"Subtitrni ajratib bo'lmadi: {tail}")
+    return True
 
 
 async def handle_media(event):
@@ -258,10 +339,17 @@ async def handle_media(event):
             job = Job(jid, uid, name, f.size or 0, jdir, jdir / f"input{ext}")
             jobs[jid] = job
             await status.edit("📥 Yuklab olinmoqda…")
-            await client.download_media(event.message, file=str(job.video),
-                                        progress_callback=Progress(status, "📥 Yuklab olinmoqda"))
-            await status.edit("🔎 Subtitrlar qidirilmoqda…")
-            job.streams = await media.probe_subtitles(job.video)
+            streamed = False
+            if is_matroska(f, ext):
+                streamed = await stream_extract(event.message, job, status)
+                if not streamed:
+                    log.info("Oqim usuli mos kelmadi, diskka yuklanadi: %s", name)
+                    job.streams, job.srts = [], {}
+            if not streamed:
+                await client.download_media(event.message, file=str(job.video),
+                                            progress_callback=Progress(status, "📥 Yuklab olinmoqda"))
+                await status.edit("🔎 Subtitrlar qidirilmoqda…")
+                job.streams = await media.probe_subtitles(job.video)
         job.touched = time.time()
         if not job.streams:
             await status.edit("😕 Bu videoda subtitr treki topilmadi.\n"
